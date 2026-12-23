@@ -1127,6 +1127,44 @@ class SOCEngine:
                 if alert:
                     alerts.append(alert)
 
+            if snap["ram_pct"] >= self.cfg.ram_warn_percent:
+                sev = "CRITICAL" if snap["ram_pct"] >= 95 else "HIGH"
+                fp = _fingerprint("ram_high", self.cfg.server_name)
+                alert = await self._record_and_maybe_alert(
+                    fingerprint=fp,
+                    website="-",
+                    event_class="VULNERABILITY",
+                    category="Server Health",
+                    severity=sev,
+                    title=f"RAM Usage Tinggi: {snap['ram_pct']}%",
+                    description=f"Pemakaian memori mencapai {snap['ram_pct']}%.",
+                    evidence=snap,
+                    source_engine="health-monitor",
+                    recommended_action=["Periksa proses pemakan RAM terbesar (`ps aux --sort=-%mem | head`)."],
+                    action_status="DETECTED",
+                )
+                if alert:
+                    alerts.append(alert)
+
+            if snap["load5"] >= self.cfg.cpu_load_warn:
+                sev = "CRITICAL" if snap["load5"] >= self.cfg.cpu_load_warn * 1.5 else "HIGH"
+                fp = _fingerprint("cpu_high", self.cfg.server_name)
+                alert = await self._record_and_maybe_alert(
+                    fingerprint=fp,
+                    website="-",
+                    event_class="VULNERABILITY",
+                    category="Server Health",
+                    severity=sev,
+                    title=f"CPU Load Tinggi: {snap['load5']} (5m)",
+                    description=f"Load average 1m={snap['load1']}, 5m={snap['load5']}.",
+                    evidence=snap,
+                    source_engine="health-monitor",
+                    recommended_action=["Periksa proses CPU tertinggi (`top -bn1 | head -n 15`)."],
+                    action_status="DETECTED",
+                )
+                if alert:
+                    alerts.append(alert)
+
             for svc, state in snap["services"].items():
                 if state == "failed":
                     fp = _fingerprint("svc_failed", self.cfg.server_name, svc)
@@ -1286,6 +1324,8 @@ class SOCEngine:
                 endpoint = _sanitize_endpoint(str(req.get("uri", "/")))
                 raw_ip = headers.get("cf-connecting-ip") or headers.get("x-forwarded-for") or str(tx.get("client_ip", ""))
                 source_ip = _validate_ip(raw_ip)
+                if source_ip in self.cfg.ignore_modsec_ips:
+                    continue
                 http_code = int(resp.get("http_code") or 0)
                 action_status = "BLOCKED" if http_code == 403 else "DETECTED"
 

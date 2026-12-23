@@ -367,6 +367,36 @@ class SOCDatabase:
             conn.commit()
             return updated
 
+    def resolve_all_incidents(self, operator: str, severity: Optional[str] = None) -> int:
+        """Bulk-resolve OPEN/ACKNOWLEDGED incidents, optionally filtered by severity."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if severity:
+                    cur.execute(
+                        """
+                        UPDATE security_events
+                        SET status = 'RESOLVED',
+                            acked_by = COALESCE(acked_by, %s),
+                            resolved_note = 'Bulk resolved via Telegram'
+                        WHERE status IN ('OPEN', 'ACKNOWLEDGED') AND severity = %s
+                        """,
+                        (operator, severity.upper()),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE security_events
+                        SET status = 'RESOLVED',
+                            acked_by = COALESCE(acked_by, %s),
+                            resolved_note = 'Bulk resolved via Telegram'
+                        WHERE status IN ('OPEN', 'ACKNOWLEDGED')
+                        """,
+                        (operator,),
+                    )
+                count = cur.rowcount or 0
+            conn.commit()
+            return count
+
     def resolve_incident(self, event_id: int, operator: str, note: str) -> bool:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -384,6 +414,36 @@ class SOCDatabase:
                 updated = cur.fetchone() is not None
             conn.commit()
             return updated
+
+    def resolve_all_incidents(self, operator: str, severity: Optional[str] = None) -> int:
+        """Bulk-resolve OPEN/ACKNOWLEDGED incidents, optionally filtered by severity."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if severity:
+                    cur.execute(
+                        """
+                        UPDATE security_events
+                        SET status = 'RESOLVED',
+                            acked_by = COALESCE(acked_by, %s),
+                            resolved_note = 'Bulk resolved via Telegram'
+                        WHERE status IN ('OPEN', 'ACKNOWLEDGED') AND severity = %s
+                        """,
+                        (operator, severity.upper()),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE security_events
+                        SET status = 'RESOLVED',
+                            acked_by = COALESCE(acked_by, %s),
+                            resolved_note = 'Bulk resolved via Telegram'
+                        WHERE status IN ('OPEN', 'ACKNOWLEDGED')
+                        """,
+                        (operator,),
+                    )
+                count = cur.rowcount or 0
+            conn.commit()
+            return count
 
     def get_status_summary(self) -> dict[str, Any]:
         with self._connect() as conn:

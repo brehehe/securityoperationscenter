@@ -39,6 +39,7 @@ class Config:
     nginx_log_paths: list[str]
     auth_log_path: str
     modsec_audit_log_path: str
+    ignore_modsec_ips: list[str]
     fail2ban_log_path: str
     backup_history_dsn: str
     critical_fim_paths: list[str]
@@ -62,6 +63,8 @@ class Config:
     detection_only: bool
     nice_level: int
     disk_warn_percent: int
+    ram_warn_percent: int
+    cpu_load_warn: float
     ssl_warn_days: int
 
     # External Security Tools
@@ -100,6 +103,7 @@ class Config:
             ),
             auth_log_path=os.getenv("AUTH_LOG_PATH", "/var/log/auth.log").strip(),
             modsec_audit_log_path=os.getenv("MODSEC_AUDIT_LOG_PATH", "/var/log/nginx/modsec_audit.log").strip(),
+            ignore_modsec_ips=_parse_list(os.getenv("IGNORE_MODSEC_IPS", "127.0.0.1,::1")),
             fail2ban_log_path=os.getenv("FAIL2BAN_LOG_PATH", "/var/log/fail2ban.log").strip(),
             backup_history_dsn=os.getenv("BACKUP_HISTORY_DSN", "dbname=backup_history user=root").strip(),
             critical_fim_paths=_parse_list(
@@ -121,6 +125,8 @@ class Config:
             detection_only=_parse_bool(os.getenv("DETECTION_ONLY", "true"), True),
             nice_level=max(0, min(19, int(os.getenv("NICE_LEVEL", "19")))),
             disk_warn_percent=max(50, min(99, int(os.getenv("DISK_WARN_PERCENT", "85")))),
+            ram_warn_percent=max(50, min(99, int(os.getenv("RAM_WARN_PERCENT", "85")))),
+            cpu_load_warn=max(1.0, float(os.getenv("CPU_LOAD_WARN", "6.0"))),
             ssl_warn_days=max(1, int(os.getenv("SSL_WARN_DAYS", "14"))),
             nuclei_bin=os.getenv("NUCLEI_BIN", "nuclei").strip(),
             trivy_bin=os.getenv("TRIVY_BIN", "trivy").strip(),

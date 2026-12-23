@@ -235,7 +235,7 @@ class SOCBotApp:
             f"Server: `{self.cfg.server_name}`\n"
             f"Mode: `{mode}`\n\n"
             "Pilih aksi di bawah atau gunakan command:\n"
-            "`/status` • `/health` • `/incidents` • `/ack <id>` • `/resolve <id>` • `/report`\n"
+            "`/status` • `/health` • `/incidents` • `/ack <id>` • `/resolve <id>` • `/resolve_all [SEV]` • `/report`\n"
             "`/scan <fim|ports|deps|malware|cron|outbound|ssl|patches|weekly|all>`",
             parse_mode=ParseMode.MARKDOWN,
             reply_markup=self._menu_keyboard(),
@@ -272,7 +272,13 @@ class SOCBotApp:
                 f"• `#{r['id']}` [{r['severity']}] *{_esc(r['title'])}* "
                 f"(`{_esc(r['website'])}`, x{r['occurrence_count']})"
             )
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+        await update.effective_message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🧹 Resolve Semua (OPEN)", callback_data="cmd:resolve_all")]]
+            ),
+        )
 
     async def cmd_ack(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_chat or not self.is_admin(update.effective_chat.id):
@@ -298,6 +304,18 @@ class SOCBotApp:
         ok = await asyncio.to_thread(self.db.resolve_incident, event_id, operator, note)
         msg = f"🔒 Insiden `#{event_id}` ditutup (RESOLVED)." if ok else f"⚠️ Insiden `#{event_id}` tidak ditemukan atau sudah RESOLVED."
         await update.effective_message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+
+    async def cmd_resolve_all(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not self.is_admin(update.effective_chat.id):
+            return
+        sev = context.args[0].upper() if context.args else None
+        operator = update.effective_user.username or str(update.effective_chat.id)
+        cnt = await asyncio.to_thread(self.db.resolve_all_incidents, operator, sev)
+        label = f" severity `{sev}`" if sev else ""
+        await update.effective_message.reply_text(
+            f"🧹 `{cnt}` insiden{label} ditutup (RESOLVED) oleh @{_esc(operator)}.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
 
     async def cmd_health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_chat or not self.is_admin(update.effective_chat.id):
@@ -363,6 +381,12 @@ class SOCBotApp:
         elif data == "cmd:incidents":
             context.args = []
             await self.cmd_incidents(update, context)
+        elif data == "cmd:resolve_all":
+            cnt = await asyncio.to_thread(self.db.resolve_all_incidents, operator, None)
+            await query.message.reply_text(
+                f"🧹 `{cnt}` insiden ditutup (RESOLVED) oleh @{_esc(operator)}.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
         elif data == "cmd:report":
             await self._send_daily_report(context.application)
         elif data.startswith("scan:"):
@@ -443,6 +467,7 @@ def main() -> None:
     app.add_handler(CommandHandler("incidents", bot_app.cmd_incidents))
     app.add_handler(CommandHandler("ack", bot_app.cmd_ack))
     app.add_handler(CommandHandler("resolve", bot_app.cmd_resolve))
+    app.add_handler(CommandHandler("resolve_all", bot_app.cmd_resolve_all))
     app.add_handler(CommandHandler("report", bot_app.cmd_report))
     app.add_handler(CommandHandler("scan", bot_app.cmd_scan))
     app.add_handler(CallbackQueryHandler(bot_app.on_callback))
