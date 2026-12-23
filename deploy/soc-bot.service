@@ -1,0 +1,17 @@
+[Unit]
+Description=IDTOTECH Security Operations Center (SOC) Telegram Bot
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/www/html/webmonitoringsystem/securityoperationscenter
+ExecStart=/var/www/html/webmonitoringsystem/securityoperationscenter/venv/bin/python bot.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
