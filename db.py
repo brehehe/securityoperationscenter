@@ -477,6 +477,83 @@ class SOCDatabase:
                     "recent_jobs": recent_jobs,
                 }
 
+    def get_daily_threat_recap(self, target_date: date) -> dict[str, Any]:
+        """Return detailed threat recap for target_date from security_events."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS unique_events,
+                           COALESCE(SUM(occurrence_count), 0) AS total_hits
+                    FROM security_events
+                    WHERE (last_seen_at AT TIME ZONE 'Asia/Jakarta')::date = %s
+                    """,
+                    (target_date,),
+                )
+                totals = dict(cur.fetchone())
+
+                cur.execute(
+                    """
+                    SELECT severity, COUNT(*) AS cnt, COALESCE(SUM(occurrence_count), 0) AS hits
+                    FROM security_events
+                    WHERE (last_seen_at AT TIME ZONE 'Asia/Jakarta')::date = %s
+                    GROUP BY severity
+                    """,
+                    (target_date,),
+                )
+                by_severity = {r["severity"]: {"cnt": int(r["cnt"]), "hits": int(r["hits"])} for r in cur.fetchall()}
+
+                cur.execute(
+                    """
+                    SELECT category, COUNT(*) AS cnt, COALESCE(SUM(occurrence_count), 0) AS hits
+                    FROM security_events
+                    WHERE (last_seen_at AT TIME ZONE 'Asia/Jakarta')::date = %s
+                    GROUP BY category
+                    ORDER BY hits DESC
+                    LIMIT 8
+                    """,
+                    (target_date,),
+                )
+                top_categories = [dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT website, COALESCE(SUM(occurrence_count), 0) AS hits
+                    FROM security_events
+                    WHERE (last_seen_at AT TIME ZONE 'Asia/Jakarta')::date = %s
+                      AND website NOT IN ('-', 'access', 'error', '')
+                    GROUP BY website
+                    ORDER BY hits DESC
+                    LIMIT 5
+                    """,
+                    (target_date,),
+                )
+                top_domains = [dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT evidence->>'source_ip' AS ip, COALESCE(SUM(occurrence_count), 0) AS hits
+                    FROM security_events
+                    WHERE (last_seen_at AT TIME ZONE 'Asia/Jakarta')::date = %s
+                      AND COALESCE(evidence->>'source_ip', '') NOT IN ('', '-')
+                    GROUP BY evidence->>'source_ip'
+                    ORDER BY hits DESC
+                    LIMIT 5
+                    """,
+                    (target_date,),
+                )
+                top_ips = [dict(r) for r in cur.fetchall()]
+
+                return {
+                    "date": target_date.isoformat(),
+                    "unique_events": int(totals["unique_events"]),
+                    "total_hits": int(totals["total_hits"]),
+                    "by_severity": by_severity,
+                    "top_categories": top_categories,
+                    "top_domains": top_domains,
+                    "top_ips": top_ips,
+                }
+
     def generate_daily_report(self, target_date: date) -> tuple[int, dict[str, Any]]:
         """Aggregate 24h metrics from PostgreSQL and store in daily_reports."""
         with self._connect() as conn:

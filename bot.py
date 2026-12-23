@@ -62,6 +62,9 @@ class SOCBotApp:
                 ],
                 [
                     InlineKeyboardButton("🔒 Cek SSL & DNS", callback_data="scan:ssl"),
+                    InlineKeyboardButton("📅 Rekap Hari Ini", callback_data="cmd:recap"),
+                ],
+                [
                     InlineKeyboardButton("📋 Kirim Daily Report", callback_data="cmd:report"),
                 ],
             ]
@@ -235,7 +238,7 @@ class SOCBotApp:
             f"Server: `{self.cfg.server_name}`\n"
             f"Mode: `{mode}`\n\n"
             "Pilih aksi di bawah atau gunakan command:\n"
-            "`/status` • `/health` • `/incidents` • `/ack <id>` • `/resolve <id>` • `/resolve_all [SEV]` • `/report`\n"
+            "`/status` • `/health` • `/incidents` • `/recap_day` • `/ack <id>` • `/resolve <id>` • `/resolve_all` • `/report`\n"
             "`/scan <fim|ports|deps|malware|cron|outbound|ssl|patches|weekly|all>`",
             parse_mode=ParseMode.MARKDOWN,
             reply_markup=self._menu_keyboard(),
@@ -336,6 +339,38 @@ class SOCBotApp:
             return
         await self._send_daily_report(context.application)
 
+    async def cmd_recap(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not self.is_admin(update.effective_chat.id):
+            return
+        today = datetime.now(self.tz).date()
+        recap = await asyncio.to_thread(self.db.get_daily_threat_recap, today)
+        sev = recap["by_severity"]
+        lines = [
+            f"📅 *REKAP ANCAMAN HARIAN ({recap['date']})*",
+            f"Server: `{self.cfg.server_name}`\n",
+            f"• *Total Event Unik* : `{recap['unique_events']}`",
+            f"• *Total Aktivitas*  : `{recap['total_hits']}x`",
+            f"• *Severity* : CRIT `{sev.get('CRITICAL', {}).get('cnt', 0)}` | "
+            f"HIGH `{sev.get('HIGH', {}).get('cnt', 0)}` | "
+            f"MED `{sev.get('MEDIUM', {}).get('cnt', 0)}` | "
+            f"LOW/INFO `{sev.get('LOW', {}).get('cnt', 0) + sev.get('INFO', {}).get('cnt', 0)}`\n",
+        ]
+        if recap["top_categories"]:
+            lines.append("*Top Jenis Ancaman:*")
+            for c in recap["top_categories"]:
+                lines.append(f"  • {_esc(c['category'])}: `{c['cnt']}` event (`{c['hits']}x`)")
+            lines.append("")
+        if recap["top_domains"]:
+            lines.append("*Top Domain Target:*")
+            for d_item in recap["top_domains"]:
+                lines.append(f"  • `{_esc(d_item['website'])}`: `{d_item['hits']}x`")
+            lines.append("")
+        if recap["top_ips"]:
+            lines.append("*Top IP Penyerang:*")
+            for ip_item in recap["top_ips"]:
+                lines.append(f"  • `{_esc(ip_item['ip'])}`: `{ip_item['hits']}x`")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_chat or not self.is_admin(update.effective_chat.id):
             return
@@ -389,6 +424,8 @@ class SOCBotApp:
             )
         elif data == "cmd:report":
             await self._send_daily_report(context.application)
+        elif data == "cmd:recap":
+            await self.cmd_recap(update, context)
         elif data.startswith("scan:"):
             target = data.split(":", 1)[1]
             context.args = [target]
@@ -469,6 +506,7 @@ def main() -> None:
     app.add_handler(CommandHandler("resolve", bot_app.cmd_resolve))
     app.add_handler(CommandHandler("resolve_all", bot_app.cmd_resolve_all))
     app.add_handler(CommandHandler("report", bot_app.cmd_report))
+    app.add_handler(CommandHandler(["recap", "recap_day"], bot_app.cmd_recap))
     app.add_handler(CommandHandler("scan", bot_app.cmd_scan))
     app.add_handler(CallbackQueryHandler(bot_app.on_callback))
     app.run_polling(drop_pending_updates=True)
