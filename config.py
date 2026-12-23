@@ -38,6 +38,9 @@ class Config:
     project_roots: list[str]
     nginx_log_paths: list[str]
     auth_log_path: str
+    modsec_audit_log_path: str
+    fail2ban_log_path: str
+    backup_history_dsn: str
     critical_fim_paths: list[str]
     target_domains: list[str]
 
@@ -96,6 +99,9 @@ class Config:
                 os.getenv("NGINX_LOG_PATHS", "/var/log/nginx/access.log,/var/log/nginx/error.log")
             ),
             auth_log_path=os.getenv("AUTH_LOG_PATH", "/var/log/auth.log").strip(),
+            modsec_audit_log_path=os.getenv("MODSEC_AUDIT_LOG_PATH", "/var/log/nginx/modsec_audit.log").strip(),
+            fail2ban_log_path=os.getenv("FAIL2BAN_LOG_PATH", "/var/log/fail2ban.log").strip(),
+            backup_history_dsn=os.getenv("BACKUP_HISTORY_DSN", "dbname=backup_history user=root").strip(),
             critical_fim_paths=_parse_list(
                 os.getenv("CRITICAL_FIM_PATHS", "/etc/nginx,/etc/ssh/sshd_config,/etc/crontab")
             ),

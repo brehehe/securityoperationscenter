@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -20,6 +21,12 @@ from urllib.parse import unquote
 
 from config import Config
 from db import SOCDatabase
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover
+    psycopg = None  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +65,7 @@ NGINX_ATTACK_PATTERNS: list[tuple[str, str, str, re.Pattern[str]]] = [
 ]
 
 SSH_FAILED_RE = re.compile(r"(Failed password|Invalid user|authentication failure).*from\s+(\d+\.\d+\.\d+\.\d+)")
+SSH_SUCCESS_RE = re.compile(r"Accepted\s+(publickey|password)\s+for\s+(\S+)\s+from\s+(\S+)")
 PRIVESC_RE = re.compile(r"(sudo:.*COMMAND=|su\[\d+\]: Successful su|usermod|useradd)")
 
 WEBSHELL_PATTERNS = [
@@ -80,6 +88,24 @@ class AlertPayload:
     occurrence_count: int
     recommended_action: list[str]
     is_new: bool
+    source_ip: str = "-"
+    rule_id: str = "-"
+    endpoint: str = "-"
+    action_status: str = "DETECTED"
+
+
+def _validate_ip(raw: str) -> str:
+    candidate = (raw or "").split(",")[0].strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return "-"
+
+
+def _sanitize_endpoint(raw_uri: str) -> str:
+    """Strip query parameters so tokens/credentials/PII never reach Telegram."""
+    path = (raw_uri or "-").split("?", 1)[0].strip()
+    return path[:120] or "/"
 
 
 def _fingerprint(*parts: str) -> str:
@@ -102,8 +128,12 @@ class SOCEngine:
         self.cfg = cfg
         self.db = db
         self._log_offsets: dict[str, int] = {}
+        self._last_backup_id: int | None = None
         self._locks: dict[str, asyncio.Lock] = {
             "logs": asyncio.Lock(),
+            "modsec": asyncio.Lock(),
+            "fail2ban": asyncio.Lock(),
+            "backup": asyncio.Lock(),
             "fim": asyncio.Lock(),
             "ports": asyncio.Lock(),
             "deps": asyncio.Lock(),
@@ -190,6 +220,10 @@ class SOCEngine:
         evidence: dict[str, Any],
         source_engine: str,
         recommended_action: list[str],
+        source_ip: str = "-",
+        rule_id: str = "-",
+        endpoint: str = "-",
+        action_status: str = "DETECTED",
     ) -> AlertPayload | None:
         rec = await asyncio.to_thread(
             self.db.record_event,
@@ -219,6 +253,10 @@ class SOCEngine:
                 occurrence_count=rec.occurrence_count,
                 recommended_action=recommended_action,
                 is_new=rec.is_new,
+                source_ip=source_ip,
+                rule_id=rule_id,
+                endpoint=endpoint,
+                action_status=action_status,
             )
         return None
 
@@ -237,6 +275,25 @@ class SOCEngine:
                 if m:
                     ip = m.group(2)
                     ssh_failures[ip] = ssh_failures.get(ip, 0) + 1
+                m_ok = SSH_SUCCESS_RE.search(line)
+                if m_ok:
+                    auth_method, ssh_user, raw_ip = m_ok.group(1), m_ok.group(2), m_ok.group(3)
+                    valid_ip = _validate_ip(raw_ip)
+                    fp = _fingerprint("ssh_ok", self.cfg.server_name, ssh_user, valid_ip)
+                    await self._record_and_maybe_alert(
+                        fingerprint=fp,
+                        website="-",
+                        event_class="ACCESS_AUDIT",
+                        category="SSH Login Berhasil",
+                        severity="INFO",
+                        title=f"SSH Login Berhasil ({auth_method}) user {ssh_user}",
+                        description=f"Login SSH berhasil dari {valid_ip} metode {auth_method}.",
+                        evidence={"user": ssh_user, "source_ip": valid_ip, "method": auth_method},
+                        source_engine="auth-log-watcher",
+                        recommended_action=["Pastikan login SSH berasal dari administrator sah."],
+                        source_ip=valid_ip,
+                        action_status="DETECTED",
+                    )
                 if PRIVESC_RE.search(line):
                     # Ignore root dropping privileges to service users (postgres, www-data)
                     if re.search(r"sudo:\s+root\s*:.*USER=(postgres|www-data)\b", line):
@@ -1199,5 +1256,177 @@ class SOCEngine:
                     if alert:
                         alerts.append(alert)
 
+            return alerts
+
+    async def scan_modsec_audit(self) -> list[AlertPayload]:
+        """Parse ModSecurity JSON audit log (sanitized: no cookies/bodies/query params)."""
+        if self._locks["modsec"].locked() or not self.cfg.modsec_audit_log_path:
+            return []
+        async with self._locks["modsec"]:
+            lines = await asyncio.to_thread(self._read_new_lines, self.cfg.modsec_audit_log_path)
+            alerts: list[AlertPayload] = []
+            for line in lines:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                tx = entry.get("transaction", {})
+                req = tx.get("request", {})
+                resp = tx.get("response", {})
+                headers = {str(k).lower(): str(v) for k, v in (req.get("headers") or {}).items()}
+                messages = tx.get("messages") or []
+                if not messages:
+                    continue
+
+                domain = (headers.get("host") or "-").split(":")[0][:100]
+                endpoint = _sanitize_endpoint(str(req.get("uri", "/")))
+                raw_ip = headers.get("cf-connecting-ip") or headers.get("x-forwarded-for") or str(tx.get("client_ip", ""))
+                source_ip = _validate_ip(raw_ip)
+                http_code = int(resp.get("http_code") or 0)
+                action_status = "BLOCKED" if http_code == 403 else "DETECTED"
+
+                # Pick primary CRS rule (ignore generic 949110 summary if specific rule exists)
+                primary = messages[0]
+                for msg_item in messages:
+                    rid = str((msg_item.get("details") or {}).get("ruleId", ""))
+                    if rid and rid not in {"949110", "980130"}:
+                        primary = msg_item
+                        break
+
+                details = primary.get("details") or {}
+                rule_id = str(details.get("ruleId") or "-")
+                tags = [str(t).lower() for t in (details.get("tags") or [])]
+
+                category = "WAF Anomaly"
+                severity = "MEDIUM"
+                if any("sqli" in t for t in tags) or rule_id.startswith("942"):
+                    category, severity = "SQL Injection", "HIGH"
+                elif any("xss" in t for t in tags) or rule_id.startswith("941"):
+                    category, severity = "Cross-Site Scripting", "HIGH"
+                elif any(t in t for t in tags if "rce" in t or "injection" in t) or rule_id.startswith(("932", "933")):
+                    category, severity = "Code Injection", "CRITICAL"
+                elif any(t in t for t in tags if "lfi" in t or "rfi" in t) or rule_id.startswith(("930", "931")):
+                    category, severity = "File Inclusion", "HIGH"
+                elif any("scanner" in t for t in tags) or rule_id.startswith("913"):
+                    category, severity = "Bot / Scanner Mencurigakan", "MEDIUM"
+
+                fp = _fingerprint("modsec", category, rule_id, domain, source_ip)
+                alert = await self._record_and_maybe_alert(
+                    fingerprint=fp,
+                    website=domain,
+                    event_class="ATTACK_ATTEMPT",
+                    category=category,
+                    severity=severity,
+                    title=f"ModSecurity {category} ({action_status})",
+                    description=f"Rule {rule_id} pada {domain}{endpoint} dari {source_ip}",
+                    evidence={"domain": domain, "endpoint": endpoint, "rule_id": rule_id, "source_ip": source_ip, "status": action_status},
+                    source_engine="modsecurity-crs",
+                    recommended_action=[
+                        f"Evaluasi Rule {rule_id} pada endpoint {endpoint} sebelum mengaktifkan mode blocking.",
+                    ],
+                    source_ip=source_ip,
+                    rule_id=rule_id,
+                    endpoint=endpoint,
+                    action_status=action_status,
+                )
+                if alert:
+                    alerts.append(alert)
+            return alerts
+
+    async def scan_fail2ban(self) -> list[AlertPayload]:
+        """Monitor Fail2Ban Ban and Unban actions from /var/log/fail2ban.log."""
+        if self._locks["fail2ban"].locked() or not self.cfg.fail2ban_log_path:
+            return []
+        async with self._locks["fail2ban"]:
+            lines = await asyncio.to_thread(self._read_new_lines, self.cfg.fail2ban_log_path)
+            alerts: list[AlertPayload] = []
+            f2b_re = re.compile(r"\[([^\]]+)\]\s+(Ban|Unban)\s+(\S+)")
+            for line in lines:
+                m = f2b_re.search(line)
+                if not m:
+                    continue
+                jail, action, raw_ip = m.group(1), m.group(2), m.group(3)
+                source_ip = _validate_ip(raw_ip)
+                is_ban = action == "Ban"
+                sev = "HIGH" if is_ban else "INFO"
+                status = "BLOCKED" if is_ban else "UNBANNED"
+                fp = _fingerprint("f2b", jail, action, source_ip)
+                alert = await self._record_and_maybe_alert(
+                    fingerprint=fp,
+                    website="-",
+                    event_class="DEFENSE_ACTION",
+                    category=f"Fail2Ban {action}",
+                    severity=sev,
+                    title=f"Fail2Ban [{jail}] {action} IP {source_ip}",
+                    description=f"Jail {jail} melakukan {action} terhadap {source_ip}.",
+                    evidence={"jail": jail, "action": action, "source_ip": source_ip},
+                    source_engine="fail2ban",
+                    recommended_action=[f"Pantau aktivitas IP {source_ip} pada jail {jail}."],
+                    source_ip=source_ip,
+                    rule_id=jail,
+                    action_status=status,
+                )
+                if alert:
+                    alerts.append(alert)
+            return alerts
+
+    async def scan_backup_status(self) -> list[AlertPayload]:
+        """Monitor backup_history.backup_runs for backup success and failures."""
+        if self._locks["backup"].locked() or not self.cfg.backup_history_dsn or psycopg is None:
+            return []
+        async with self._locks["backup"]:
+            def _fetch_new_runs() -> list[dict[str, Any]]:
+                with psycopg.connect(self.cfg.backup_history_dsn, row_factory=dict_row) as conn:
+                    with conn.cursor() as cur:
+                        if self._last_backup_id is None:
+                            cur.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM backup_runs")
+                            self._last_backup_id = int(cur.fetchone()["max_id"])
+                            return []
+                        cur.execute(
+                            """
+                            SELECT id, tier, status, error_stage
+                            FROM backup_runs
+                            WHERE id > %s
+                            ORDER BY id ASC
+                            LIMIT 20
+                            """,
+                            (self._last_backup_id,),
+                        )
+                        return [dict(r) for r in cur.fetchall()]
+
+            alerts: list[AlertPayload] = []
+            try:
+                rows = await asyncio.to_thread(_fetch_new_runs)
+                for row in rows:
+                    self._last_backup_id = max(self._last_backup_id or 0, int(row["id"]))
+                    tier = str(row.get("tier") or "-")
+                    st = str(row.get("status") or "").lower()
+                    is_fail = st != "success"
+                    fp = _fingerprint("backup", str(row["id"]), tier, st)
+                    alert = await self._record_and_maybe_alert(
+                        fingerprint=fp,
+                        website="-",
+                        event_class="BACKUP_AUDIT",
+                        category="Backup Monitoring",
+                        severity="CRITICAL" if is_fail else "INFO",
+                        title=f"Backup Tier {tier} {'GAGAL' if is_fail else 'Berhasil'}",
+                        description=f"Backup run #{row['id']} tier={tier} status={st}.",
+                        evidence={"run_id": row["id"], "tier": tier, "status": st},
+                        source_engine="backup-monitor",
+                        recommended_action=(
+                            ["Periksa log `journalctl -u backup-bot -n 50` segera."]
+                            if is_fail
+                            else ["Backup berjalan normal."]
+                        ),
+                        action_status="FAILED" if is_fail else "SUCCESS",
+                    )
+                    if alert:
+                        alerts.append(alert)
+            except Exception as exc:
+                logger.debug("Backup status check skipped/error: %s", exc)
             return alerts
 

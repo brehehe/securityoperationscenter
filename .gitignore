@@ -1,0 +1,25 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Python Virtualenv & Cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Logs, Backups & Temporary Files
+*.log
+*.bak
+*.sql
+*.sqlite
+*.sqlite3
+*.tmp
+*.swp
+.DS_Store

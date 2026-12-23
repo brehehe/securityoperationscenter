@@ -72,18 +72,19 @@ class SOCBotApp:
         icon = "🚨" if alert.severity == "CRITICAL" else "⚠️"
         actions = "\n".join(f"- {_esc(a)}" for a in alert.recommended_action) or "- Investigasi lebih lanjut."
         occ_line = f" (x{alert.occurrence_count})" if alert.occurrence_count > 1 else ""
-        detail_line = f"• *Detail*   : `{_esc(alert.detail)}`\n" if alert.detail else ""
         return (
             f"{icon} *{alert.severity} SECURITY ALERT*\n\n"
             f"*{_esc(alert.title)}*{occ_line}\n\n"
-            f"• *Event ID* : `#{alert.event_id}`\n"
-            f"• *Server*   : `{_esc(alert.server_name)}`\n"
-            f"• *Website*  : `{_esc(alert.website)}`\n"
-            f"• *Class*    : `{alert.event_class}`\n"
-            f"• *Category* : {_esc(alert.category)}\n"
-            f"{detail_line}"
-            f"• *Status*   : Requires Investigation\n"
-            f"• *Time*     : `{now_str}`\n\n"
+            f"• *Event ID*      : `#{alert.event_id}`\n"
+            f"• *Server*        : `{_esc(alert.server_name)}`\n"
+            f"• *Domain*        : `{_esc(alert.website)}`\n"
+            f"• *IP Sumber*     : `{_esc(alert.source_ip)}`\n"
+            f"• *Jenis Ancaman* : {_esc(alert.category)}\n"
+            f"• *Severity*      : `{alert.severity}`\n"
+            f"• *Rule ID*       : `{_esc(alert.rule_id)}`\n"
+            f"• *Endpoint*      : `{_esc(alert.endpoint)}`\n"
+            f"• *Status*        : `{_esc(alert.action_status)}`\n"
+            f"• *Time*          : `{now_str}`\n\n"
             f"*Recommended Action:*\n{actions}"
         )
 
@@ -169,6 +170,9 @@ class SOCBotApp:
     # --- Scheduled Jobs ---
     async def job_watch_logs(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         alerts = await self.engine.scan_logs()
+        alerts.extend(await self.engine.scan_modsec_audit())
+        alerts.extend(await self.engine.scan_fail2ban())
+        alerts.extend(await self.engine.scan_backup_status())
         if alerts:
             await self._send_alerts(context.application, alerts)
 
